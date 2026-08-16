@@ -6,6 +6,7 @@ Run with:  streamlit run app.py
 Features
 --------
 * Enter video script text and a Pexels search keyword.
+* Configure background RGB color settings.
 * Generate TTS audio → fetch background video → render final MP4.
 * Preview the finished video in the browser.
 * Approve & upload to YouTube / TikTok with one click.
@@ -64,13 +65,11 @@ _DEFAULTS = {
     "generating": False,
     "upload_youtube": True,
     "upload_tiktok": True,
-    # BUG FIX: Persist the keyword and title/description so they survive
-    # a st.rerun() after "Regenerate BG" — without this the form fields
-    # reset to empty and the regen uses "nature" as a fallback.
     "last_keyword": "",
     "last_title": "",
     "last_description": "",
     "last_script": "",
+    "last_bg_color": "#121218",
     "seen_reddit_ids": set(),
 }
 
@@ -175,20 +174,16 @@ with st.expander("🤖 Source Content from Reddit"):
     if "reddit_story" in st.session_state:
         story = st.session_state["reddit_story"]
         if st.button("📝 Use this Story", use_container_width=True):
-            # Update the underlying session state values
             st.session_state.last_script = story["text"]
             st.session_state.last_title = story["title"]
             st.session_state.last_description = f"Story from r/{story['subreddit']}\n#shorts #reddit"
             st.session_state.last_keyword = reddit_category.lower()
 
-            # CRITICAL: Also update the widget keys directly so the form
-            # reflects the changes even if the user has already typed.
             st.session_state.f_script = st.session_state.last_script
             st.session_state.f_title = st.session_state.last_title
             st.session_state.f_desc = st.session_state.last_description
             st.session_state.f_keyword = st.session_state.last_keyword
 
-            # We use st.rerun() to populate the form fields in the next run
             st.rerun()
 
 # ── Input form ───────────────────────────────────────────────────────────
@@ -206,6 +201,11 @@ with st.form("video_form"):
         placeholder='e.g. "ocean waves", "city night", "forest"',
         value=st.session_state.last_keyword,
         key="f_keyword"
+    )
+    bg_color_hex = st.color_picker(
+        "🎨 Background RGB / Fallback Color",
+        value=st.session_state.last_bg_color,
+        key="f_bg_color"
     )
     video_title = st.text_input(
         "🏷️ Video Title",
@@ -229,7 +229,7 @@ with st.form("video_form"):
 #  Generate pipeline
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _run_generate(script: str, kw: str) -> None:
+def _run_generate(script: str, kw: str, bg_color: str) -> None:
     """Run the full TTS → fetch segments → stitch → render pipeline."""
     progress = st.progress(0, text="Starting…")
 
@@ -241,12 +241,17 @@ def _run_generate(script: str, kw: str) -> None:
 
     # Step 2 — Fetch relevant clips for script segments
     progress.progress(30, text="🎥 Analyzing script and fetching relevant clips…")
-    clips_metadata = get_clips_for_script(script, duration, base_keyword=kw)
-    st.session_state.video_path = clips_metadata  # Store the list of clips
+    try:
+        clips_metadata = get_clips_for_script(script, duration, base_keyword=kw)
+    except Exception as fetch_err:
+        logger.warning("Failed to fetch stock clips (%s). Will fallback to RGB color background.", fetch_err)
+        clips_metadata = []
+
+    st.session_state.video_path = clips_metadata
 
     # Step 3 — Render
     progress.progress(70, text="🔧 Stitching and rendering final video…")
-    final_path = render_final_video(audio_path, clips_metadata)
+    final_path = render_final_video(audio_path, clips_metadata, background_rgb=bg_color)
     st.session_state.final_video_path = final_path
 
     progress.progress(100, text="✅ Video connected to story!")
@@ -254,9 +259,9 @@ def _run_generate(script: str, kw: str) -> None:
 
 
 if generate_btn:
-    # Read from keys to be extra sure they match current state
     script_text = st.session_state.get("f_script", "").strip()
     keyword = st.session_state.get("f_keyword", "").strip()
+    bg_color_hex = st.session_state.get("f_bg_color", "#121218")
     video_title = st.session_state.get("f_title", "").strip()
     video_description = st.session_state.get("f_desc", "").strip()
 
@@ -265,16 +270,14 @@ if generate_btn:
     elif not keyword:
         st.warning("Please enter a background keyword.")
     else:
-        # BUG FIX: Persist form values before running pipeline so they
-        # survive st.rerun(). Without this, clicking "Regenerate BG"
-        # after a rerun loses the keyword/title/description.
         st.session_state.last_keyword = keyword
         st.session_state.last_title = video_title
         st.session_state.last_description = video_description
         st.session_state.last_script = script_text
+        st.session_state.last_bg_color = bg_color_hex
 
         try:
-            _run_generate(script_text.strip(), keyword.strip())
+            _run_generate(script_text.strip(), keyword.strip(), bg_color_hex)
         except Exception as exc:
             st.error(f"❌ Pipeline error: {exc}")
 
@@ -304,9 +307,6 @@ if st.session_state.final_video_path and Path(st.session_state.final_video_path)
             if not platforms:
                 st.warning("Select at least one upload target in the sidebar.")
             else:
-                # BUG FIX: Use persisted session values — the form variables
-                # (video_title, video_description) are empty on a rerun
-                # because Streamlit re-executes the form with no user input.
                 title = st.session_state.last_title or "Untitled Video"
                 desc = st.session_state.last_description or ""
 
@@ -336,16 +336,19 @@ if st.session_state.final_video_path and Path(st.session_state.final_video_path)
             if st.session_state.audio_path and st.session_state.audio_duration:
                 try:
                     with st.spinner("Analyzing script and fetching new clips…"):
-                        # Use the persisted script for semantic regeneration
                         script = st.session_state.last_script or "nature"
                         keyword = st.session_state.last_keyword or "nature"
-                        new_clips = get_clips_for_script(
-                            script, st.session_state.audio_duration, base_keyword=keyword
-                        )
+                        bg_color = st.session_state.last_bg_color or "#121218"
+                        try:
+                            new_clips = get_clips_for_script(
+                                script, st.session_state.audio_duration, base_keyword=keyword
+                            )
+                        except Exception:
+                            new_clips = []
                         st.session_state.video_path = new_clips
 
                         final_path = render_final_video(
-                            st.session_state.audio_path, new_clips
+                            st.session_state.audio_path, new_clips, background_rgb=bg_color
                         )
                         st.session_state.final_video_path = final_path
                     st.rerun()
@@ -357,18 +360,15 @@ if st.session_state.final_video_path and Path(st.session_state.final_video_path)
     # ── Discard ──────────────────────────────────────────────────────
     with col3:
         if st.button("❌ Discard", use_container_width=True):
-            # Clean up generated files
             for directory in (AUDIO_DIR, VIDEO_DIR, FINAL_DIR):
                 if directory.exists():
                     for f in directory.iterdir():
-                        # BUG FIX: Only delete files, not subdirectories.
                         if f.is_file():
                             try:
                                 f.unlink()
                             except Exception:
                                 pass
 
-            # Reset session
             for key in _DEFAULTS:
                 st.session_state[key] = _DEFAULTS[key]
             st.rerun()
@@ -383,4 +383,3 @@ st.caption(
     "Faceless Video Pipeline · Built with edge-tts, Pexels, moviepy, "
     "Playwright & Streamlit"
 )
-
